@@ -761,6 +761,7 @@
 
 <script>
 const STORAGE_KEY = 'gastos_local';
+const PENDING_KEY = 'gastos_pendientes';
 const CONFIG_KEY = 'gastos_config';
 const THEME_KEY = 'gastos_theme';
 
@@ -810,9 +811,35 @@ const CAT_ICONS = {
 let selectedCommon = 'Sí';
 let selectedBeneficiarios = ['Marin', 'Viboras'];
 let config = JSON.parse(localStorage.getItem(CONFIG_KEY) || '{}');
-let gastos = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+let gastos = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); // última copia de la hoja
+let pendientes = []; // gastos que la hoja todavía no ha confirmado
+
+// Cuánto esperamos una respuesta de Apps Script, y cuánto dejamos pasar tras
+// un envío sin respuesta clara antes de reenviar (podría estar aún en marcha).
+const SEND_TIMEOUT = 30000;
+const RETRY_GRACE = 30000;
+
+function loadPendientes() {
+  const stored = localStorage.getItem(PENDING_KEY);
+  if (stored !== null) {
+    pendientes = JSON.parse(stored);
+    return;
+  }
+  // Primera vez con esta versión: los gastos con `ts` se metieron desde este
+  // móvil y no sabemos si llegaron a la hoja. Se comprobará al sincronizar.
+  pendientes = gastos.filter(g => g.ts).map(({ ts, ...g }) => ({ ...g, id: `${ts}`, attempted: true, retryAfter: 0 }));
+  gastos = gastos.filter(g => !g.ts);
+  savePendientes();
+  saveGastos();
+}
+
+function savePendientes() { localStorage.setItem(PENDING_KEY, JSON.stringify(pendientes)); }
+function saveGastos() { localStorage.setItem(STORAGE_KEY, JSON.stringify(gastos)); }
+
+function todosLosGastos() { return [...pendientes, ...gastos]; }
 
 function init() {
+  loadPendientes();
   setToday();
   document.getElementById('script-url').value = config.scriptUrl || '';
   updateSubtitle();
@@ -822,6 +849,7 @@ function init() {
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) syncFromSheets();
   });
+  window.addEventListener('online', syncFromSheets);
 }
 
 function updateSubtitle(status) {
@@ -830,8 +858,12 @@ function updateSubtitle(status) {
     sub.textContent = 'Sin conectar — configura primero';
     return;
   }
+  const n = pendientes.length;
+  const pendientesTxt = `${n} gasto${n !== 1 ? 's' : ''} pendiente${n !== 1 ? 's' : ''} de enviar`;
   if (status === 'syncing') {
     sub.textContent = '↻ Sincronizando…';
+  } else if (n) {
+    sub.textContent = status === 'error' ? `⚠️ Sin conexión — ${pendientesTxt}` : `⏳ ${pendientesTxt}`;
   } else if (status === 'error') {
     sub.textContent = '⚠️ Sin conexión — mostrando datos guardados';
   } else {
@@ -845,13 +877,138 @@ function updateSubtitle(status) {
 // plano (cambiar de app y volver, desbloquear el móvil...). Así el Historial
 // y el Resumen reflejan también lo que se añade directamente en la hoja,
 // no solo lo metido desde este formulario.
+//
+// Después reenvía lo que siga pendiente. Siempre en este orden: la lectura
+// dice si un envío sin respuesta llegó en realidad, y así no se duplica.
 async function syncFromSheets() {
   if (!config.scriptUrl) return;
+  const vista = () => JSON.stringify([gastos, pendientes.map(p => p.id)]);
+  const antes = vista();
   updateSubtitle('syncing');
-  const data = await fetchGastosFromSheets();
+  const data = await withSyncLock(async () => {
+    const leido = await fetchGastosFromSheets();
+    if (leido) await flushPendientes();
+    return leido;
+  });
   updateSubtitle(data ? 'ok' : 'error');
+  scheduleRetry();
+  // Sin cambios no se repinta, para no borrar la búsqueda ni los filtros
+  if (vista() === antes) return;
   if (currentTab === 'resumen') renderResumen();
   if (currentTab === 'historial') renderHistorial();
+}
+
+// Solo una lectura o envío a la vez, también entre pestañas: comparten la
+// lista de pendientes y si no podrían reenviar el mismo gasto las dos.
+let syncQueue = Promise.resolve();
+function withSyncLock(fn) {
+  const run = () => {
+    reloadFromStorage();
+    return fn();
+  };
+  if (navigator.locks) return navigator.locks.request('gastos-sync', run);
+  const result = syncQueue.then(run);
+  syncQueue = result.catch(() => {});
+  return result;
+}
+
+function reloadFromStorage() {
+  gastos = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+  loadPendientes();
+}
+
+let retryTimer = null;
+let retryDelay = RETRY_GRACE;
+function scheduleRetry() {
+  clearTimeout(retryTimer);
+  if (!pendientes.length) { retryDelay = RETRY_GRACE; return; }
+  if (!config.scriptUrl) return;
+  retryTimer = setTimeout(() => { if (!document.hidden) syncFromSheets(); }, retryDelay + 1000);
+  retryDelay = Math.min(retryDelay * 2, 300000);
+}
+
+async function flushPendientes() {
+  let next;
+  while ((next = pendientes.find(p => !(p.retryAfter > Date.now())))) {
+    if (!await sendPendiente(next.id)) return;
+  }
+}
+
+// Envía un pendiente y solo lo da por guardado si la hoja responde "ok".
+async function sendPendiente(id) {
+  if (!navigator.onLine) return false;
+  // Se apunta el intento antes de enviar, por si la app se cierra a medias
+  const p = updatePendiente(id, { attempted: true, retryAfter: Date.now() + SEND_TIMEOUT + RETRY_GRACE });
+  if (!p) return true;
+  const params = new URLSearchParams({
+    year: p.year,
+    month: `${p.month}-01`,
+    date: p.date,
+    paidBy: p.paidBy,
+    type: p.type,
+    amount: p.amount,
+    category: p.category,
+    subcategory: p.subcategory,
+    common: p.common,
+    beneficiarios: p.beneficiarios
+  });
+  let json = null;
+  try {
+    json = await fetchJson(`${config.scriptUrl}?${params}`);
+  } catch(e) {}
+  if (json?.status === 'ok') {
+    reloadFromStorage();
+    pendientes = pendientes.filter(x => x.id !== id);
+    const { id: _id, attempted, retryAfter, ...gasto } = p;
+    gastos.unshift(gasto);
+    savePendientes();
+    saveGastos();
+    return true;
+  }
+  // Un rechazo explícito se puede reintentar ya; sin respuesta clara, se espera
+  updatePendiente(id, { retryAfter: json?.status ? 0 : Date.now() + RETRY_GRACE });
+  return false;
+}
+
+function updatePendiente(id, changes) {
+  loadPendientes();
+  const p = pendientes.find(x => x.id === id);
+  if (!p) return null;
+  Object.assign(p, changes);
+  savePendientes();
+  return p;
+}
+
+async function fetchJson(url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), SEND_TIMEOUT);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Quita de pendientes los gastos ya intentados que han aparecido en la hoja
+// desde la copia anterior. Se cuentan filas nuevas, no coincidencias a secas,
+// para no confundir dos gastos idénticos (dos cafés el mismo día).
+function descartarYaGuardados(antes, ahora) {
+  const clave = g => JSON.stringify([
+    g.date, g.paidBy, Math.round(parseFloat(g.amount) * 100), g.category, String(g.subcategory ?? '').trim()
+  ]);
+  const nuevas = {};
+  ahora.forEach(g => { const k = clave(g); nuevas[k] = (nuevas[k] || 0) + 1; });
+  antes.forEach(g => { const k = clave(g); if (nuevas[k]) nuevas[k]--; });
+  loadPendientes();
+  pendientes = pendientes.filter(p => {
+    const k = clave(p);
+    if (!p.attempted || !nuevas[k]) return true;
+    nuevas[k]--;
+    return false;
+  });
+  savePendientes();
 }
 
 function setToday() {
@@ -904,6 +1061,7 @@ function saveConfig() {
   localStorage.setItem(CONFIG_KEY, JSON.stringify(config));
   updateSubtitle();
   showToast('✓ Configuración guardada');
+  syncFromSheets();
 }
 
 async function submitGasto() {
@@ -918,13 +1076,11 @@ async function submitGasto() {
   if (!date) { showToast('Selecciona una fecha', true); return; }
   if (!subcategory) { showToast('Añade una descripción', true); return; }
 
-  const [y, m, d] = date.split('-');
-  const dateObj = new Date(date);
   const sign = type === 'Gasto' ? -1 : 1;
   const finalAmount = sign * Math.abs(amount);
 
   const gasto = {
-    year: y,
+    year: date.substring(0,4),
     month: date.substring(0,7),
     date: date,
     paidBy,
@@ -934,36 +1090,33 @@ async function submitGasto() {
     subcategory,
     common: selectedCommon,
     beneficiarios: selectedBeneficiarios.join(';'),
-    ts: Date.now()
+    id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    attempted: false,
+    retryAfter: 0
   };
 
   const btn = document.getElementById('submit-btn');
   btn.disabled = true;
   btn.textContent = 'Guardando…';
 
-  // Save locally always
-  gastos.unshift(gasto);
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(gastos));
+  // Primero a pendientes: sale de ahí solo cuando la hoja lo confirma
+  loadPendientes();
+  pendientes.unshift(gasto);
+  savePendientes();
 
   if (config.scriptUrl) {
-    try {
-      const params = new URLSearchParams({
-        year: y,
-        month: `${y}-${m}-01`,
-        date: `${y}-${m}-${d}`,
-        paidBy,
-        type,
-        amount: finalAmount,
-        category,
-        subcategory,
-        common: selectedCommon,
-        beneficiarios: selectedBeneficiarios.join(';')
-      });
-      await fetch(`${config.scriptUrl}?${params}`);
+    await withSyncLock(async () => {
+      // Una sincronización en marcha puede haberlo enviado ya
+      const p = pendientes.find(x => x.id === gasto.id);
+      if (p && !p.attempted) await sendPendiente(gasto.id);
+    });
+    if (pendientes.some(p => p.id === gasto.id)) {
+      showToast('⚠️ Guardado en el móvil — se enviará más tarde', true);
+    } else {
       showToast('✓ Guardado en Google Sheets');
-    } catch(e) {
-      showToast('⚠️ Guardado local — error con Sheets', true);
     }
+    updateSubtitle();
+    scheduleRetry();
   } else {
     showToast('✓ Guardado localmente (sin Sheets)');
   }
@@ -979,10 +1132,9 @@ async function submitGasto() {
 async function fetchGastosFromSheets() {
   if (!config.scriptUrl) return null;
   try {
-    const res = await fetch(`${config.scriptUrl}?action=read`);
-    const json = await res.json();
+    const json = await fetchJson(`${config.scriptUrl}?action=read`);
     if (json.status === 'ok' && Array.isArray(json.data)) {
-      gastos = json.data.map(g => {
+      const leidos = json.data.map(g => {
         // Normalizar fecha a YYYY-MM-DD sea cual sea el formato que venga
         const d = new Date(g.date);
         if (!isNaN(d)) {
@@ -994,7 +1146,9 @@ async function fetchGastosFromSheets() {
         }
         return g;
       });
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(gastos));
+      descartarYaGuardados(gastos, leidos);
+      gastos = leidos;
+      saveGastos();
       return gastos;
     }
   } catch(e) {}
@@ -1011,7 +1165,7 @@ function renderResumen() {
   // gastos ya está sincronizado por syncFromSheets() (al abrir la app y al
   // volver a primer plano) — pintar con lo que hay en memoria es instantáneo
   // y evita pedirle los mismos datos a Google Sheets dos veces seguidas.
-  const data = gastos;
+  const data = todosLosGastos();
 
   const now = new Date();
   const currentMonth = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}`;
@@ -1232,7 +1386,7 @@ function renderHistorial() {
   // Igual que en Resumen: pinta con lo que syncFromSheets ya sincronizó,
   // sin volver a pedirlo — así no se nota el viaje de ida y vuelta a Google
   // cada vez que entras en la pestaña.
-  historialData = gastos.slice().sort((a, b) => {
+  historialData = todosLosGastos().sort((a, b) => {
     return (b.date || '').localeCompare(a.date || '');
   });
 
@@ -1277,7 +1431,7 @@ function paintHistorial(data) {
             <div class="expense-icon">${CAT_ICONS[g.category] || icon('M224,48H32A16,16,0,0,0,16,64V192a16,16,0,0,0,16,16H224a16,16,0,0,0,16-16V64A16,16,0,0,0,224,48Zm0,16V88H32V64Zm0,128H32V104H224v88Zm-16-24a8,8,0,0,1-8,8H168a8,8,0,0,1,0-16h32A8,8,0,0,1,208,168Zm-64,0a8,8,0,0,1-8,8H120a8,8,0,0,1,0-16h16A8,8,0,0,1,144,168Z')}</div>
             <div class="expense-info">
               <div class="expense-cat">${g.category}</div>
-              <div class="expense-sub">${g.subcategory || ''} · ${g.paidBy}</div>
+              <div class="expense-sub">${'retryAfter' in g ? '⏳ Pendiente · ' : ''}${g.subcategory || ''} · ${g.paidBy}</div>
             </div>
             <div class="expense-amount ${parseFloat(g.amount)>0?'income':''}">${parseFloat(g.amount)>0?'+':''}${parseFloat(g.amount).toFixed(2)}€</div>
           </div>
