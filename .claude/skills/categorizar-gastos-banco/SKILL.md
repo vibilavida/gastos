@@ -1,6 +1,6 @@
 ---
 name: categorizar-gastos-banco
-description: Categoriza un extracto bancario (CSV de BBVA, Kutxabank, Revolut, B100 o cualquier otro banco) contra el histórico real de gastos de la usuaria y genera un Excel de revisión con las filas nuevas resaltadas donde hace falta confirmar categoría y reparto antes de pegarlas en su Google Sheet maestro. Actívala SIEMPRE que la usuaria mencione: importar o categorizar un extracto bancario, movimientos del banco, un csv del banco, "categorizar mis gastos", BBVA, Kutxabank, Revolut, B100, subir/procesar un extracto, o pedir ayuda para meter transacciones nuevas en su hoja de gastos personal — incluso si no dice la palabra "categorizar" explícitamente.
+description: Categoriza un extracto bancario (CSV de BBVA, Kutxabank, Revolut, B100 o cualquier otro banco) contra el histórico real de gastos de la usuaria y genera un Excel de revisión con las filas nuevas resaltadas donde hace falta confirmar categoría y reparto y, cuando ella lo confirma, las envía a su Google Sheet maestro sin duplicar filas. Actívala SIEMPRE que la usuaria mencione: importar o categorizar un extracto bancario, movimientos del banco, un csv del banco, "categorizar mis gastos", BBVA, Kutxabank, Revolut, B100, subir/procesar un extracto, o pedir ayuda para meter transacciones nuevas en su hoja de gastos personal — incluso si no dice la palabra "categorizar" explícitamente.
 ---
 
 # Categorizar gastos del banco
@@ -9,9 +9,10 @@ La usuaria lleva sus gastos compartidos con su pareja (Marin) en un Google
 Sheet manual — cada fila la escribe a mano. Esta skill le ahorra la parte
 mecánica: coge un extracto bancario en bruto y le devuelve casi-listas las
 filas nuevas, categorizadas por precedente y marcadas en color donde su
-criterio humano sigue haciendo falta. Ella sigue teniendo el control final
-— nada se escribe en el Google Sheet real, solo se genera un Excel de
-staging para que lo revise y luego pegue las filas ya correctas.
+criterio humano sigue haciendo falta. Ella sigue teniendo el control final:
+primero se genera un Excel de staging para que lo revise, y solo cuando ella
+confirma que está revisado se envían las filas a su Google Sheet (Paso 6).
+Nunca escribas en la hoja sin esa confirmación.
 
 ## Antes de empezar
 
@@ -66,7 +67,7 @@ sin más):
 - Si su fecha es **posterior** a `last_reviewed_through`: normal, hay un
   hueco esperado (tiempo que pasó desde la última vez). Sigue sin más.
 - Si su fecha es **igual o anterior**: probablemente esa tanda ya se la
-  generaste antes y quizás nunca la pegó en su Sheet (o la pegó y te está
+  generaste antes y quizás nunca llegó a su Sheet (o llegó y te está
   pidiendo repetir un rango ya cubierto). Dile lo que recuerdas — *"la última
   vez te generé `<cuenta>` hasta `<last_reviewed_through>`, ¿quieres que
   incluya igualmente ese rango o prefieres que empiece después?"* — y sigue
@@ -235,10 +236,27 @@ La `script_url` es la URL de despliegue del Apps Script (la misma que usa
 la webapp para leer). Si la usuaria no la tiene a mano, pídesela — está en
 el Google Apps Script bajo "Implementaciones".
 
+El script necesita además la clave de acceso en la variable de entorno
+`GASTOS_CLAVE` (la misma que está en Configurar en la app). Que la defina la
+usuaria en su terminal o entorno; no la escribas en ningún archivo del repo,
+que es público.
+
 El script lee las columnas `Date`, `Paid by`, `Income/expense`, `Amount`,
 `Category`, `Subcategory`, `Common` y `Quien se beneficia` del Excel y las
-envía en una petición POST al endpoint `action=write_batch`. El Apps Script
-las añade al final de la hoja.
+envía por POST con `action=write_batch`. El Apps Script
+(`apps-script/EscribirLote.gs`) las añade debajo del último gasto y copia las
+fórmulas de reparto. O entra el lote entero o, si hay algún dato no válido, no
+entra nada.
 
-Si el script devuelve OK, confirma cuántas filas se escribieron. Si devuelve
-error, muestra el mensaje completo para que la usuaria pueda diagnosticarlo.
+**Duplicados.** Los movimientos que ya están en la hoja (misma fecha, mismo
+`Paid by` y mismo importe) se omiten, así que es seguro repetir un envío que
+se cortó a medias o dio error. Si quieres ver antes qué pasaría, añade
+`--simular`: no escribe nada.
+
+Si el script devuelve OK, di cuántas filas se escribieron. Si omitió alguna,
+enséñale la lista: cuando la descripción de la hoja no se parezca a la del
+Excel, puede ser otro gasto distinto que coincide en día e importe, y tendría
+que añadirlo a mano. Si devuelve error, muestra el mensaje completo para que
+pueda diagnosticarlo.
+
+No guardes la `script_url` en ningún archivo del repositorio: es público.

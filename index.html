@@ -723,6 +723,10 @@
         <label class="config-label">URL del Apps Script</label>
         <input class="config-input" type="url" id="script-url" placeholder="https://script.google.com/macros/s/…/exec">
       </div>
+      <div class="config-field">
+        <label class="config-label" for="script-clave">Clave de acceso</label>
+        <input class="config-input" type="password" id="script-clave" placeholder="La que muestra crearClave" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
       <button class="save-btn" onclick="saveConfig()">Guardar configuración</button>
     </div>
 
@@ -743,12 +747,18 @@
 
       <div class="step-card">
         <div class="step-num">3</div>
-        <div class="step-title">Despliega como app web</div>
-        <div class="step-body">Haz clic en <strong>Implementar → Nueva implementación</strong>. Elige tipo: <em>Aplicación web</em>. En "Ejecutar como" selecciona <em>Yo</em>. En "Quién tiene acceso" selecciona <em>Cualquier persona</em>. Pulsa Implementar y autoriza.</div>
+        <div class="step-title">Protégelo con una clave</div>
+        <div class="step-body">Añade <a href="https://github.com/vibilavida/gastos/blob/main/apps-script/proteger-acceso.gs" target="_blank" rel="noopener">este código</a> siguiendo los pasos de su cabecera. Ejecuta <code>crearClave</code> y pega la clave arriba, en cada móvil que use la app. Sin ella, cualquiera con la URL podría ver tus gastos.</div>
       </div>
 
       <div class="step-card">
         <div class="step-num">4</div>
+        <div class="step-title">Despliega como app web</div>
+        <div class="step-body">Haz clic en <strong>Implementar → Nueva implementación</strong>. Elige tipo: <em>Aplicación web</em>. En "Ejecutar como" selecciona <em>Yo</em>. En "Quién tiene acceso" selecciona <em>Cualquier persona</em> (la clave es la que protege tus datos). Pulsa Implementar y autoriza.</div>
+      </div>
+
+      <div class="step-card">
+        <div class="step-num">5</div>
         <div class="step-title">Copia la URL</div>
         <div class="step-body">Copia la URL que aparece tras el despliegue (empieza por <code>https://script.google.com/macros/s/…</code>) y pégala arriba en esta pantalla.</div>
       </div>
@@ -842,6 +852,7 @@ function init() {
   loadPendientes();
   setToday();
   document.getElementById('script-url').value = config.scriptUrl || '';
+  document.getElementById('script-clave').value = config.clave || '';
   updateSubtitle();
   paintThemeButton();
   syncFromSheets();
@@ -862,6 +873,8 @@ function updateSubtitle(status) {
   const pendientesTxt = `${n} gasto${n !== 1 ? 's' : ''} pendiente${n !== 1 ? 's' : ''} de enviar`;
   if (status === 'syncing') {
     sub.textContent = '↻ Sincronizando…';
+  } else if (status === 'unauthorized') {
+    sub.textContent = `🔒 Clave incorrecta — ${n ? pendientesTxt : 'revisa Config'}`;
   } else if (n) {
     sub.textContent = status === 'error' ? `⚠️ Sin conexión — ${pendientesTxt}` : `⏳ ${pendientesTxt}`;
   } else if (status === 'error') {
@@ -890,7 +903,7 @@ async function syncFromSheets() {
     if (leido) await flushPendientes();
     return leido;
   });
-  updateSubtitle(data ? 'ok' : 'error');
+  updateSubtitle(claveRechazada ? 'unauthorized' : data ? 'ok' : 'error');
   scheduleRetry();
   // Sin cambios no se repinta, para no borrar la búsqueda ni los filtros
   if (vista() === antes) return;
@@ -940,7 +953,7 @@ async function sendPendiente(id) {
   // Se apunta el intento antes de enviar, por si la app se cierra a medias
   const p = updatePendiente(id, { attempted: true, retryAfter: Date.now() + SEND_TIMEOUT + RETRY_GRACE });
   if (!p) return true;
-  const params = new URLSearchParams({
+  const params = {
     year: p.year,
     month: `${p.month}-01`,
     date: p.date,
@@ -951,10 +964,11 @@ async function sendPendiente(id) {
     subcategory: p.subcategory,
     common: p.common,
     beneficiarios: p.beneficiarios
-  });
+  };
   let json = null;
   try {
-    json = await fetchJson(`${config.scriptUrl}?${params}`);
+    json = await fetchJson(scriptUrlCon(params));
+    claveRechazada = json.status === 'unauthorized';
   } catch(e) {}
   if (json?.status === 'ok') {
     reloadFromStorage();
@@ -1058,11 +1072,22 @@ function showToast(msg, isError) {
 function saveConfig() {
   const url = document.getElementById('script-url').value.trim();
   config.scriptUrl = url;
+  config.clave = document.getElementById('script-clave').value.trim();
   localStorage.setItem(CONFIG_KEY, JSON.stringify(config));
   updateSubtitle();
   showToast('✓ Configuración guardada');
   syncFromSheets();
 }
+
+// Todas las llamadas al Apps Script pasan por aquí para llevar la clave.
+function scriptUrlCon(params) {
+  const query = new URLSearchParams(params);
+  if (config.clave) query.set('clave', config.clave);
+  return `${config.scriptUrl}?${query}`;
+}
+
+// true si el Apps Script rechazó la última llamada por falta de clave válida.
+let claveRechazada = false;
 
 async function submitGasto() {
   const amount = parseFloat(document.getElementById('amount').value);
@@ -1111,11 +1136,11 @@ async function submitGasto() {
       if (p && !p.attempted) await sendPendiente(gasto.id);
     });
     if (pendientes.some(p => p.id === gasto.id)) {
-      showToast('⚠️ Guardado en el móvil — se enviará más tarde', true);
+      showToast(claveRechazada ? '🔒 Guardado en el móvil — clave incorrecta' : '⚠️ Guardado en el móvil — se enviará más tarde', true);
     } else {
       showToast('✓ Guardado en Google Sheets');
     }
-    updateSubtitle();
+    updateSubtitle(claveRechazada ? 'unauthorized' : 'ok');
     scheduleRetry();
   } else {
     showToast('✓ Guardado localmente (sin Sheets)');
@@ -1131,8 +1156,10 @@ async function submitGasto() {
 
 async function fetchGastosFromSheets() {
   if (!config.scriptUrl) return null;
+  claveRechazada = false;
   try {
-    const json = await fetchJson(`${config.scriptUrl}?action=read`);
+    const json = await fetchJson(scriptUrlCon({ action: 'read' }));
+    claveRechazada = json.status === 'unauthorized';
     if (json.status === 'ok' && Array.isArray(json.data)) {
       const leidos = json.data.map(g => {
         // Normalizar fecha a YYYY-MM-DD sea cual sea el formato que venga
