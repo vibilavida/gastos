@@ -235,6 +235,11 @@ La `script_url` es la URL de despliegue del Apps Script (la misma que usa
 la webapp para leer). Si la usuaria no la tiene a mano, pídesela — está en
 el Google Apps Script bajo "Implementaciones".
 
+El script necesita además la clave de acceso en la variable de entorno
+`GASTOS_CLAVE` (la misma que está en Configurar en la app). Que la defina la
+usuaria en su terminal o entorno; no la escribas en ningún archivo del repo,
+que es público.
+
 El script lee las columnas `Date`, `Paid by`, `Income/expense`, `Amount`,
 `Category`, `Subcategory`, `Common` y `Quien se beneficia` del Excel y las
 envía en una petición POST al endpoint `action=write_batch`. El Apps Script

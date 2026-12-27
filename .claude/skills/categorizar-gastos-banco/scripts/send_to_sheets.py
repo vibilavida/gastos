@@ -7,9 +7,11 @@ Usage:
 
 El script lee las filas del Excel (ya corregidas por la usuaria), construye
 el payload JSON y hace un POST al Apps Script con action=write_batch.
+La clave de acceso se lee de la variable de entorno GASTOS_CLAVE.
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -39,10 +41,11 @@ def read_xlsx(xlsx_path: Path) -> list[dict]:
     return rows
 
 
-def send_batch(rows: list[dict], script_url: str) -> dict:
+def send_batch(rows: list[dict], script_url: str, clave: str) -> dict:
     try:
         resp = requests.post(
             script_url,
+            params={"clave": clave},
             json={"action": "write_batch", "rows": rows},
             timeout=90,
             allow_redirects=True
@@ -50,7 +53,8 @@ def send_batch(rows: list[dict], script_url: str) -> dict:
         resp.raise_for_status()
         return resp.json()
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        # Los errores de requests incluyen la URL completa, con la clave dentro
+        return {"status": "error", "message": str(e).replace(clave, "***")}
 
 
 def main() -> int:
@@ -65,17 +69,25 @@ def main() -> int:
         print(f"ERROR: no encuentro el archivo {xlsx_path}")
         return 1
 
+    clave = os.environ.get("GASTOS_CLAVE", "").strip()
+    if not clave:
+        print("ERROR: falta la clave de acceso en la variable GASTOS_CLAVE")
+        return 1
+
     rows = read_xlsx(xlsx_path)
     if not rows:
         print("No hay filas para enviar.")
         return 0
 
     print(f"Enviando {len(rows)} filas a Google Sheets...")
-    result = send_batch(rows, script_url)
+    result = send_batch(rows, script_url, clave)
 
     if result.get("status") == "ok":
         print(f"OK: {result.get('written', len(rows))} filas escritas en el Sheet.")
         return 0
+    elif result.get("status") == "unauthorized":
+        print("ERROR: clave incorrecta. No se ha escrito ninguna fila.")
+        return 1
     else:
         print(f"ERROR: {result.get('message', result)}")
         return 1
