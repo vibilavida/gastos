@@ -5,7 +5,8 @@ Claude does the categorization reasoning and writes a JSON file describing
 the new rows (see the JSON shape below). This script's only job is the
 mechanical part: lay the rows out with the exact same columns as the
 historical sheet, and highlight the cells that are guesses so the user knows
-what to double-check before pasting into the master Google Sheet.
+what to double-check before send_to_sheets.py sends them to the master
+Google Sheet.
 
 Usage:
     python3 generate_xlsx.py <input.json> [--reference path/to/historico-gastos.csv]
