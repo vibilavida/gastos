@@ -6,7 +6,10 @@
 Este repositorio es público: no subas aquí la URL del despliegue, el ID de la
 hoja ni la clave de acceso.
 
-## Instalar
+`proteger-acceso.gs` comprueba la clave de acceso antes de leer o escribir.
+Instálalo primero, con los pasos de su cabecera.
+
+## Instalar `EscribirLote.gs`
 
 1. En la hoja de cálculo, abre **Extensiones → Apps Script**.
 2. Crea un archivo de secuencia de comandos llamado `EscribirLote` y pega
@@ -15,7 +18,7 @@ hoja ni la clave de acceso.
    prueba aparte, envía dos veces el mismo lote y debe escribir `CORRECTO` en
    el registro. No toca la hoja real.
 4. `EscribirLote.gs` no publica nada por sí solo: define `doPostGastos_(e)`, y
-   quien la llama es el `doPost` que comprueba la clave de acceso. Si el
+   quien la llama es el `doPost` de `proteger-acceso.gs`. Si el
    proyecto ya tiene un `doPostGastos_` o atiende `write_batch` en otro sitio,
    quédate solo con esta versión.
 5. En **Implementar → Gestionar implementaciones**, edita la que ya existe y

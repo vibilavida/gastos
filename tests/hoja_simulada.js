@@ -1,4 +1,4 @@
-// Ejecuta apps-script/EscribirLote.gs detrás de un servidor HTTP local, con una
+// Ejecuta los archivos de apps-script/ detrás de un servidor HTTP local, con una
 // hoja de cálculo en memoria que imita lo que el script usa de Google Sheets.
 const fs = require('fs');
 const http = require('http');
@@ -57,6 +57,7 @@ const dos = n => String(n).padStart(2, '0');
 const contexto = vm.createContext({
   Date, console,
   SpreadsheetApp: { getActiveSpreadsheet: () => libro, flush() {}, CopyPasteType: { PASTE_FORMULA: 1 } },
+  PropertiesService: { getScriptProperties: () => ({ getProperty: () => 'clave-de-prueba' }) },
   LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
   Utilities: { formatDate: d => `${d.getFullYear()}-${dos(d.getMonth() + 1)}-${dos(d.getDate())}` },
   ContentService: {
@@ -64,7 +65,9 @@ const contexto = vm.createContext({
     createTextOutput: t => ({ setMimeType: () => t }),
   },
 });
-vm.runInContext(fs.readFileSync(path.join(__dirname, '../apps-script/EscribirLote.gs'), 'utf8'), contexto);
+for (const archivo of ['proteger-acceso.gs', 'EscribirLote.gs']) {
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../apps-script', archivo), 'utf8'), contexto);
+}
 
 const servidor = http.createServer((req, res) => {
   let cuerpo = '';
@@ -72,7 +75,10 @@ const servidor = http.createServer((req, res) => {
   req.on('end', () => {
     res.setHeader('Content-Type', 'application/json');
     res.end(req.method === 'GET' ? JSON.stringify(hoja.celdas)
-      : contexto.doPostGastos_({ postData: { contents: cuerpo } }));
+      : contexto.doPost({
+        parameter: Object.fromEntries(new URL(req.url, 'http://x').searchParams),
+        postData: { contents: cuerpo },
+      }));
   });
 });
 servidor.listen(0, '127.0.0.1', () => console.log(servidor.address().port));

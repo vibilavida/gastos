@@ -10,10 +10,13 @@ el payload JSON y hace un POST al Apps Script con action=write_batch. El Apps
 Script (apps-script/EscribirLote.gs) omite los movimientos que ya están en la
 hoja, así que repetir un envío no duplica filas.
 
+La clave de acceso se lee de la variable de entorno GASTOS_CLAVE.
+
 Con --simular no se escribe nada: solo dice qué se añadiría y qué se omitiría.
 """
 
 import argparse
+import os
 import re
 import sys
 from datetime import date, datetime
@@ -74,13 +77,14 @@ def read_xlsx(xlsx_path: Path) -> list[dict]:
     return rows
 
 
-def send_batch(rows: list[dict], script_url: str, dry_run: bool = False) -> dict:
+def send_batch(rows: list[dict], script_url: str, clave: str, dry_run: bool = False) -> dict:
     # La simulación es otra acción, y no una opción de write_batch, para que un
     # Apps Script que no la conozca la rechace en vez de escribir las filas.
     action = "simulate_batch" if dry_run else "write_batch"
     try:
         resp = requests.post(
             script_url,
+            params={"clave": clave},
             json={"action": action, "rows": rows},
             timeout=90,
             allow_redirects=True
@@ -88,7 +92,8 @@ def send_batch(rows: list[dict], script_url: str, dry_run: bool = False) -> dict
         resp.raise_for_status()
         return resp.json()
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        # Los errores de requests incluyen la URL completa, con la clave dentro
+        return {"status": "error", "message": str(e).replace(clave, "***")}
 
 
 def main() -> int:
@@ -102,6 +107,11 @@ def main() -> int:
         print(f"ERROR: no encuentro el archivo {args.xlsx_path}")
         return 1
 
+    clave = os.environ.get("GASTOS_CLAVE", "").strip()
+    if not clave:
+        print("ERROR: falta la clave de acceso en la variable GASTOS_CLAVE")
+        return 1
+
     try:
         rows = read_xlsx(args.xlsx_path)
     except ValueError as e:
@@ -112,8 +122,11 @@ def main() -> int:
         return 0
 
     print(f"{'Simulando el envío de' if args.simular else 'Enviando'} {len(rows)} filas a Google Sheets...")
-    result = send_batch(rows, args.script_url, args.simular)
+    result = send_batch(rows, args.script_url, clave, args.simular)
 
+    if result.get("status") == "unauthorized":
+        print("ERROR: clave incorrecta. No se ha escrito ninguna fila.")
+        return 1
     # Un Apps Script antiguo no devuelve "skipped": no se puede dar por bueno.
     if result.get("status") != "ok" or "skipped" not in result:
         print(f"ERROR: {result.get('message', result)}")

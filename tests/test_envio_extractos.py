@@ -2,6 +2,7 @@
 
 import csv
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -46,9 +47,10 @@ class EnvioTest(unittest.TestCase):
                         "--reference", str(reference)], check=True, capture_output=True)
         return out
 
-    def send(self, path, *flags):
+    def send(self, path, *flags, clave="clave-de-prueba"):
         r = subprocess.run([sys.executable, str(SCRIPTS / "send_to_sheets.py"), *flags,
-                            str(path), self.url], capture_output=True, text=True)
+                            str(path), self.url], capture_output=True, text=True,
+                           env={**os.environ, "GASTOS_CLAVE": clave})
         self.assertEqual(r.stderr, "")
         return r.returncode, r.stdout
 
@@ -96,6 +98,14 @@ class EnvioTest(unittest.TestCase):
         wb.save(path)
         _, out = self.send(path)
         self.assertIn("OK: 0 filas", out)
+
+    def test_sin_la_clave_correcta_no_escribe(self):
+        before = self.expenses()
+        path = self.excel([movement("10/01/2026", "-2,50", "Café")])
+        for clave in ("", "otra"):
+            code, out = self.send(path, clave=clave)
+            self.assertEqual(code, 1, out)
+        self.assertEqual(self.expenses(), before)
 
     def test_simular_no_escribe(self):
         before = self.expenses()
